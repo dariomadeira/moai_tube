@@ -21,6 +21,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Implementación del plugin `moai_tube` sobre MediaServiceCore (MIT).
@@ -43,6 +46,22 @@ class MoaiTubePlugin : IYouTubePlugin {
     private var preferredClientName: String? = null
 
     private val channelCursors = java.util.concurrent.ConcurrentHashMap<String, MediaGroup>()
+    private val searchCursors = java.util.concurrent.ConcurrentHashMap<String, MediaGroup>()
+    @Volatile
+    private var homeExecutor: ExecutorService? = null
+
+    private fun getHomeExecutor(): ExecutorService {
+        val current = homeExecutor
+        if (current != null && !current.isShutdown) return current
+        return synchronized(this) {
+            val again = homeExecutor
+            if (again != null && !again.isShutdown) {
+                again
+            } else {
+                Executors.newFixedThreadPool(4).also { homeExecutor = it }
+            }
+        }
+    }
 
     // AppClient (enum de MediaServiceCore) no está expuesto en los AAR como API
     // pública, así que se resuelve por reflexión (cacheada). Si una versión
@@ -225,7 +244,41 @@ class MoaiTubePlugin : IYouTubePlugin {
     override fun search(query: String): String {
         requireContext()
         val content = YouTubeServiceManager.instance().contentService
-        val groups = content.getSearch(query).orEmpty()
+        val rawArg = query.trim()
+
+        // Paginación bajo demanda: "<query>|next" continúa el MediaGroup cacheado.
+        if (rawArg.endsWith("|next")) {
+            val qKey = rawArg.removeSuffix("|next").trim()
+            val prev = searchCursors[qKey]
+            if (prev == null || prev.nextPageKey.isNullOrEmpty()) {
+                searchCursors.remove(qKey)
+                return JSONObject()
+                    .put("query", qKey)
+                    .put("hasMore", false)
+                    .put("items", JSONArray())
+                    .toString()
+            }
+            val next = runCatching { content.continueGroup(prev) }.getOrNull()
+            val items = JSONArray()
+            for (item in next?.mediaItems.orEmpty()) {
+                if (!item.videoId.isNullOrEmpty()) {
+                    items.put(itemToJson(item))
+                }
+            }
+            val hasMore = next != null && !next.nextPageKey.isNullOrEmpty() && items.length() > 0
+            if (hasMore && next != null) {
+                searchCursors[qKey] = next
+            } else {
+                searchCursors.remove(qKey)
+            }
+            return JSONObject()
+                .put("query", qKey)
+                .put("hasMore", hasMore)
+                .put("items", items)
+                .toString()
+        }
+
+        val groups = content.getSearch(rawArg).orEmpty()
         val items = JSONArray()
         for (group in groups) {
             for (item in group.mediaItems.orEmpty()) {
@@ -234,8 +287,16 @@ class MoaiTubePlugin : IYouTubePlugin {
                 }
             }
         }
+        val cursorGroup = groups.firstOrNull { !it.nextPageKey.isNullOrEmpty() }
+        val hasMore = cursorGroup != null && !cursorGroup.nextPageKey.isNullOrEmpty()
+        if (hasMore && cursorGroup != null) {
+            searchCursors[rawArg] = cursorGroup
+        } else {
+            searchCursors.remove(rawArg)
+        }
         return JSONObject()
-            .put("query", query)
+            .put("query", rawArg)
+            .put("hasMore", hasMore)
             .put("items", items)
             .toString()
     }
@@ -385,6 +446,11 @@ class MoaiTubePlugin : IYouTubePlugin {
         val content = YouTubeServiceManager.instance().contentService
         fun isEmpty(g: List<MediaGroup>?) = g.isNullOrEmpty() || g.all { it.mediaItems.isNullOrEmpty() }
 
+        val cleanQueries = fallbackQueries?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        if (cleanQueries.isNotEmpty()) {
+            return homeFromQueriesParallel(content, cleanQueries)
+        }
+
         var groups: List<MediaGroup>? = runCatching { content.home }.getOrNull()
         if (isEmpty(groups)) {
             groups = runCatching {
@@ -392,29 +458,66 @@ class MoaiTubePlugin : IYouTubePlugin {
             }.getOrNull()
         }
         if (isEmpty(groups)) {
-            val queries = fallbackQueries?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
-                ?: DEFAULT_FALLBACK_QUERIES
-            val todayTop = SearchOptions.UPLOAD_DATE_TODAY or SearchOptions.SORT_BY_VIEW_COUNT
-            val weekTop = SearchOptions.UPLOAD_DATE_THIS_WEEK or SearchOptions.SORT_BY_VIEW_COUNT
-            groups = queries.mapNotNull { q ->
-                val todayGroup = runCatching {
-                    content.getSearch(q, todayTop)?.firstOrNull { !it.mediaItems.isNullOrEmpty() }
-                }.getOrNull()
-                if (todayGroup != null && (todayGroup.mediaItems?.size ?: 0) >= 6) {
-                    todayGroup
-                } else {
-                    runCatching {
-                        content.getSearch(q, weekTop)?.firstOrNull { !it.mediaItems.isNullOrEmpty() }
-                    }.getOrNull() ?: todayGroup
-                }
-            }
+            return homeFromQueriesParallel(content, DEFAULT_FALLBACK_QUERIES)
         }
         return JSONObject()
             .put("rows", groupsToJson(groups.orEmpty()))
             .toString()
     }
 
+    private fun homeFromQueriesParallel(
+        content: com.liskovsoft.mediaserviceinterfaces.ContentService,
+        queries: List<String>,
+    ): String {
+        val todayTop = SearchOptions.UPLOAD_DATE_TODAY or SearchOptions.SORT_BY_VIEW_COUNT
+        val weekTop = SearchOptions.UPLOAD_DATE_THIS_WEEK or SearchOptions.SORT_BY_VIEW_COUNT
+
+        val executor = getHomeExecutor()
+        val futures = queries.map { q ->
+            executor.submit(
+                Callable<Pair<String, MediaGroup?>> {
+                    val todayGroup = runCatching {
+                        content.getSearch(q, todayTop)?.firstOrNull { !it.mediaItems.isNullOrEmpty() }
+                    }.getOrNull()
+                    val picked = if (todayGroup != null && (todayGroup.mediaItems?.size ?: 0) >= 6) {
+                        todayGroup
+                    } else {
+                        runCatching {
+                            content.getSearch(q, weekTop)?.firstOrNull { !it.mediaItems.isNullOrEmpty() }
+                        }.getOrNull() ?: todayGroup
+                    }
+                    q to picked
+                },
+            )
+        }
+
+        val rows = JSONArray()
+        for (future in futures) {
+            val (q, group) = runCatching { future.get() }.getOrNull() ?: continue
+            if (group == null) continue
+            val items = JSONArray()
+            for (item in group.mediaItems.orEmpty()) {
+                if (!item.videoId.isNullOrEmpty()) {
+                    items.put(itemToJson(item))
+                }
+            }
+            if (items.length() > 0) {
+                rows.put(
+                    JSONObject()
+                        .put("title", group.title ?: "")
+                        .put("query", q)
+                        .put("items", items),
+                )
+            }
+        }
+        return JSONObject().put("rows", rows).toString()
+    }
+
     override fun shutdown() {
+        channelCursors.clear()
+        searchCursors.clear()
+        homeExecutor?.shutdownNow()
+        homeExecutor = null
         initialized = false
         appContext = null
         PluginAssets.pluginDir = null
@@ -528,7 +631,7 @@ class MoaiTubePlugin : IYouTubePlugin {
         private const val TAG = "MoaiTubePlugin"
 
         /** Mantener sincronizado con `version` en `build.gradle.kts` (raíz). */
-        const val PLUGIN_VERSION = "1.0.11"
+        const val PLUGIN_VERSION = "1.0.12"
 
         // Clientes de MediaServiceCore probados directo contra VideoInfoService
         // (sin pasar por la caché de FormatInfoWrapper) para obtener DASH/HLS HD.
