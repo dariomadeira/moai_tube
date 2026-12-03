@@ -17,6 +17,7 @@ import com.liskovsoft.youtubeapi.videoinfo.models.VideoInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -111,6 +112,8 @@ class MoaiTubePlugin : IYouTubePlugin {
         val videoInfoService = VideoInfoService.instance()
 
         var bestInfo: MediaItemFormatInfo? = null
+        var bestSubtitlesInfo: MediaItemFormatInfo? = null
+        val triedClients = HashSet<String>()
         val order = buildList {
             preferredClientName?.let { add(it) }
             for (name in HD_CLIENTS) {
@@ -119,6 +122,7 @@ class MoaiTubePlugin : IYouTubePlugin {
         }
 
         for (clientName in order) {
+            triedClients.add(clientName)
             try {
                 val clientObj = appClientValueOf.invoke(null, clientName) ?: continue
                 val videoInfo = getVideoInfoMethod.invoke(
@@ -128,6 +132,9 @@ class MoaiTubePlugin : IYouTubePlugin {
                     null,
                 ) as? VideoInfo ?: continue
                 val info = YouTubeMediaItemFormatInfo.from(videoInfo) ?: continue
+                if (!info.subtitles.isNullOrEmpty() && bestSubtitlesInfo == null) {
+                    bestSubtitlesInfo = info
+                }
                 if (info.isUnplayable) {
                     Log.w(TAG, "resolve($videoId) $clientName unplayable: ${info.playabilityReason}")
                     if (bestInfo == null) bestInfo = info
@@ -139,7 +146,8 @@ class MoaiTubePlugin : IYouTubePlugin {
                     TAG,
                     "resolve($videoId) $clientName (${info.clientInfo?.clientName}): " +
                         "dash=$hasDash hls=$hasHls sabr=${info.containsSabrFormats()} " +
-                        "url=${info.containsUrlFormats()} adapt=${info.adaptiveFormats?.size ?: 0}",
+                        "url=${info.containsUrlFormats()} adapt=${info.adaptiveFormats?.size ?: 0} " +
+                        "subs=${info.subtitles?.size ?: 0}",
                 )
                 if (hasHls) {
                     bestInfo = info
@@ -159,13 +167,50 @@ class MoaiTubePlugin : IYouTubePlugin {
         }
 
         val info = bestInfo ?: return errorJson("sin respuesta de YouTube")
-        return buildResolveJson(ctx, videoId, info)
+        if (!info.isUnplayable && info.subtitles.isNullOrEmpty() && bestSubtitlesInfo == null) {
+            bestSubtitlesInfo = fetchFallbackSubtitles(videoInfoService, videoId, triedClients)
+        }
+        return buildResolveJson(ctx, videoId, info, bestSubtitlesInfo ?: info)
+    }
+
+    /**
+     * Algunos clientes HLS (p. ej. VISIONOS) devuelven `captions = 0` aunque el
+     * video sí tenga subtítulos. En ese caso consultamos un cliente con captions
+     * (IOS / ANDROID_VR) sólo para recuperar las pistas WebVTT sin perder el HLS.
+     */
+    private fun fetchFallbackSubtitles(
+        videoInfoService: VideoInfoService,
+        videoId: String,
+        alreadyTried: Set<String>,
+    ): MediaItemFormatInfo? {
+        for (clientName in SUBTITLE_FALLBACK_CLIENTS) {
+            if (clientName in alreadyTried) continue
+            try {
+                val clientObj = appClientValueOf.invoke(null, clientName) ?: continue
+                val videoInfo = getVideoInfoMethod.invoke(
+                    videoInfoService,
+                    clientObj,
+                    videoId,
+                    null,
+                ) as? VideoInfo ?: continue
+                val info = YouTubeMediaItemFormatInfo.from(videoInfo) ?: continue
+                if (!info.subtitles.isNullOrEmpty()) {
+                    Log.i(TAG, "resolve($videoId) subtítulos recuperados vía $clientName (${info.subtitles?.size})")
+                    return info
+                }
+            } catch (t: Throwable) {
+                val cause = t.cause ?: t
+                Log.w(TAG, "resolve($videoId) fallback subtítulos $clientName falló: ${cause.message}")
+            }
+        }
+        return null
     }
 
     private fun buildResolveJson(
         ctx: Context,
         videoId: String,
         info: MediaItemFormatInfo,
+        subtitlesInfo: MediaItemFormatInfo,
     ): String {
         val clientName = info.clientInfo?.clientName ?: "unknown"
         val userAgent = info.clientInfo?.userAgent?.takeIf { it.isNotBlank() }
@@ -184,7 +229,7 @@ class MoaiTubePlugin : IYouTubePlugin {
             .put("client", clientName)
             .put("summary", summary)
             .put("headers", JSONObject().put("User-Agent", userAgent))
-            .put("subtitles", buildSubtitlesJson(info))
+            .put("subtitles", buildSubtitlesJson(subtitlesInfo))
 
         if (info.isUnplayable) {
             return out.put("error", info.playabilityReason ?: "no se puede reproducir").toString()
@@ -570,47 +615,85 @@ class MoaiTubePlugin : IYouTubePlugin {
         return sdf.format(Date(epochMs))
     }
 
+    private data class SubTrack(
+        val name: String,
+        val language: String,
+        val url: String,
+        val isAuto: Boolean,
+        val isTranslatable: Boolean,
+        val priority: Int,
+    )
+
     private fun buildSubtitlesJson(info: MediaItemFormatInfo): JSONArray {
         val arr = JSONArray()
         val subs = info.subtitles.orEmpty()
         if (subs.isEmpty()) return arr
 
         val seenKeys = HashSet<String>()
+        val tracks = ArrayList<SubTrack>()
         var hasSpanish = false
-        var translatableFallbackUrl: String? = null
 
         for (sub in subs) {
             val rawUrl = sub.baseUrl?.trim().orEmpty()
             if (rawUrl.isEmpty()) continue
             val vttUrl = ensureVttFormat(rawUrl)
             val lang = sub.languageCode?.trim().orEmpty()
+            val langLower = lang.lowercase(Locale.US)
             val name = sub.name?.trim().takeIf { !it.isNullOrEmpty() } ?: lang.ifEmpty { "Subtítulos" }
-            val key = "${lang.lowercase(Locale.US)}|${name.lowercase(Locale.US)}"
+            val nameLower = name.lowercase(Locale.US)
+            val isAuto = rawUrl.contains("kind=asr", ignoreCase = true) ||
+                nameLower.contains("auto") ||
+                nameLower.contains("generad")
+            val key = "$langLower|$nameLower"
             if (!seenKeys.add(key)) continue
 
-            if (lang.lowercase(Locale.US).startsWith("es")) {
-                hasSpanish = true
+            val isEs = langLower == "es" || langLower.startsWith("es-") || langLower.startsWith("es_")
+            val isEn = langLower == "en" || langLower.startsWith("en-") || langLower.startsWith("en_")
+            if (isEs) hasSpanish = true
+
+            val priority = when {
+                isEs && !isAuto -> 0
+                isEs -> 1
+                isEn && !isAuto -> 2
+                isEn -> 3
+                !isAuto -> 4
+                else -> 5
             }
-            if (translatableFallbackUrl == null && sub.isTranslatable) {
-                translatableFallbackUrl = vttUrl
-            }
-            arr.put(
-                JSONObject()
-                    .put("name", name)
-                    .put("language", lang)
-                    .put("url", vttUrl)
-                    .put("mimeType", "text/vtt"),
+            tracks.add(
+                SubTrack(
+                    name = name,
+                    language = lang,
+                    url = vttUrl,
+                    isAuto = isAuto,
+                    isTranslatable = sub.isTranslatable,
+                    priority = priority,
+                ),
             )
         }
 
-        // Si no hay pista en español pero alguna es traducible, ofrecer Español auto-traducido.
-        if (!hasSpanish && translatableFallbackUrl != null) {
-            val sep = if (translatableFallbackUrl.contains("?")) "&" else "?"
+        if (tracks.isEmpty()) return arr
+        tracks.sortBy { it.priority }
+
+        // Si no hay pista nativa en español, ofrecer Español traducido en cliente
+        // (YouTube responde HTTP 429 a `&tlang=es` en /api/timedtext).
+        if (!hasSpanish) {
+            val source = tracks.firstOrNull { it.isTranslatable } ?: tracks.first()
+            val encodedSrc = URLEncoder.encode(source.url, "UTF-8")
             arr.put(
                 JSONObject()
                     .put("name", "Español (traducido)")
                     .put("language", "es")
-                    .put("url", "${translatableFallbackUrl}${sep}tlang=es")
+                    .put("url", "moai-translate://es?src=$encodedSrc")
+                    .put("mimeType", "text/vtt"),
+            )
+        }
+
+        for (t in tracks) {
+            arr.put(
+                JSONObject()
+                    .put("name", t.name)
+                    .put("language", t.language)
+                    .put("url", t.url)
                     .put("mimeType", "text/vtt"),
             )
         }
@@ -631,18 +714,24 @@ class MoaiTubePlugin : IYouTubePlugin {
         private const val TAG = "MoaiTubePlugin"
 
         /** Mantener sincronizado con `version` en `build.gradle.kts` (raíz). */
-        const val PLUGIN_VERSION = "1.0.12"
+        const val PLUGIN_VERSION = "1.0.13"
 
         // Clientes de MediaServiceCore probados directo contra VideoInfoService
         // (sin pasar por la caché de FormatInfoWrapper) para obtener DASH/HLS HD.
+        // IOS va antes que VISIONOS porque ambos dan HLS pero IOS incluye captionTracks.
         private val HD_CLIENTS = listOf(
+            "IOS",
             "ANDROID_VR",
             "VISIONOS",
-            "IOS",
             "TV_SAMSUNG",
             "TV_DOWNGRADED",
             "WEB_EMBED",
             "TV",
+        )
+
+        private val SUBTITLE_FALLBACK_CLIENTS = listOf(
+            "IOS",
+            "ANDROID_VR",
         )
 
         private val DEFAULT_FALLBACK_QUERIES = listOf(
