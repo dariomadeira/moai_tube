@@ -48,13 +48,20 @@ configurations.all {
 // Extrae classes.jar de los 4 AAR locales de MediaServiceCore para compilar en JVM.
 val extractedAarsDir = layout.buildDirectory.dir("extracted-aars").get().asFile
 val localAarsDir = rootProject.file("libs")
-val localAarJars = mutableListOf<File>()
+val localAarJars = localAarsDir
+    .takeIf { it.isDirectory }
+    ?.listFiles { f -> f.extension == "aar" }
+    ?.sortedBy { it.name }
+    ?.map { aar -> File(extractedAarsDir, "${aar.nameWithoutExtension}.jar") }
+    .orEmpty()
 
-if (localAarsDir.isDirectory) {
-    extractedAarsDir.mkdirs()
-    localAarsDir.listFiles { f -> f.extension == "aar" }?.sortedBy { it.name }?.forEach { aar ->
-        val outJar = File(extractedAarsDir, "${aar.nameWithoutExtension}.jar")
-        if (!outJar.exists() || outJar.lastModified() < aar.lastModified()) {
+val extractLocalAars by tasks.registering {
+    inputs.dir(localAarsDir)
+    outputs.dir(extractedAarsDir)
+    doLast {
+        extractedAarsDir.mkdirs()
+        localAarsDir.listFiles { f -> f.extension == "aar" }?.sortedBy { it.name }?.forEach { aar ->
+            val outJar = File(extractedAarsDir, "${aar.nameWithoutExtension}.jar")
             ZipFile(aar).use { zip ->
                 val entry = zip.getEntry("classes.jar")
                 if (entry != null) {
@@ -63,9 +70,6 @@ if (localAarsDir.isDirectory) {
                     }
                 }
             }
-        }
-        if (outJar.exists()) {
-            localAarJars.add(outJar)
         }
     }
 }
@@ -83,7 +87,7 @@ dependencies {
     compileOnly(files(androidJar))
 
     // Clases de los 4 AAR de MediaServiceCore (se empaquetan en plugin.dex)
-    implementation(files(localAarJars))
+    implementation(files(localAarJars) { builtBy(extractLocalAars) })
 
     // Dependencias Java puras de MediaServiceCore (mismas versiones que SharedModules)
     implementation("com.squareup.retrofit2:retrofit:2.5.0")
@@ -140,7 +144,7 @@ dependencies {
 }
 
 tasks.named("compileKotlin") {
-    dependsOn(extractExternalAars)
+    dependsOn(extractLocalAars, extractExternalAars)
 }
 
 fun sha256(file: File): String {
@@ -164,7 +168,7 @@ fun sha256(file: File): String {
  * - `manifest.json` con SHA-256 de cada artefacto
  */
 tasks.register("packagePlugin") {
-    dependsOn("jar", extractExternalAars)
+    dependsOn("jar", extractLocalAars, extractExternalAars)
     doLast {
         require(d8Bin.isFile) { "No se encontró d8 en: ${d8Bin.absolutePath}" }
         require(androidJar.isFile) { "No se encontró android.jar en: ${androidJar.absolutePath}" }
