@@ -636,6 +636,9 @@ class MoaiTubePlugin : IYouTubePlugin {
         for (sub in subs) {
             val rawUrl = sub.baseUrl?.trim().orEmpty()
             if (rawUrl.isEmpty()) continue
+            // MediaServiceCore sintetiza ~150 pistas traducidas con `tlang=`,
+            // que YouTube rechaza con HTTP 429: solo dejamos pistas nativas.
+            if (rawUrl.contains("tlang=", ignoreCase = true)) continue
             val vttUrl = ensureVttFormat(rawUrl)
             val lang = sub.languageCode?.trim().orEmpty()
             val langLower = lang.lowercase(Locale.US)
@@ -714,7 +717,7 @@ class MoaiTubePlugin : IYouTubePlugin {
         private const val TAG = "MoaiTubePlugin"
 
         /** Mantener sincronizado con `version` en `build.gradle.kts` (raíz). */
-        const val PLUGIN_VERSION = "1.0.13"
+        const val PLUGIN_VERSION = "1.0.14"
 
         // Clientes de MediaServiceCore probados directo contra VideoInfoService
         // (sin pasar por la caché de FormatInfoWrapper) para obtener DASH/HLS HD.
