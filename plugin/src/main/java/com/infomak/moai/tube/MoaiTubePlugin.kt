@@ -724,7 +724,7 @@ class MoaiTubePlugin : IYouTubePlugin {
         private const val TAG = "MoaiTubePlugin"
 
         /** Mantener sincronizado con `version` en `build.gradle.kts` (raíz). */
-        const val PLUGIN_VERSION = "1.0.14"
+        const val PLUGIN_VERSION = "1.0.15"
 
         // Clientes de MediaServiceCore probados directo contra VideoInfoService
         // (sin pasar por la caché de FormatInfoWrapper) para obtener DASH/HLS HD.
