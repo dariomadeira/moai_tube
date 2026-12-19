@@ -462,18 +462,25 @@ class MoaiTubePlugin : IYouTubePlugin {
             channelCursors.remove(actualChannelId)
         }
 
-        // Avatar del canal (logo del header): el metadata de cualquier video lo
-        // trae en authorImageUrl. Si no vino por "video:", lo pedimos del primer
-        // video del canal.
-        if (channelAvatar.isEmpty()) {
+        // Avatar y nombre real del canal (header): el metadata de cualquier
+        // video los trae en authorImageUrl y author. Si faltó alguno (p. ej.
+        // cuando se consultó por channelId directo), lo pedimos del primer
+        // video del canal para no depender de los badges de la grilla (4K, HD).
+        if (channelAvatar.isEmpty() || resolvedChannelName.isEmpty()) {
             val firstVideoId = resultGroups.firstNotNullOfOrNull { g ->
                 g.mediaItems?.firstOrNull { !it.videoId.isNullOrEmpty() }?.videoId
             }
             if (!firstVideoId.isNullOrEmpty()) {
-                channelAvatar = runCatching {
+                val meta = runCatching {
                     YouTubeServiceManager.instance().mediaItemService
-                        .getMetadata(firstVideoId)?.authorImageUrl?.trim().orEmpty()
-                }.getOrNull().orEmpty()
+                        .getMetadata(firstVideoId)
+                }.getOrNull()
+                if (channelAvatar.isEmpty()) {
+                    channelAvatar = meta?.authorImageUrl?.trim().orEmpty()
+                }
+                if (resolvedChannelName.isEmpty()) {
+                    resolvedChannelName = meta?.author?.trim().orEmpty()
+                }
             }
         }
 
