@@ -8,12 +8,15 @@ import com.liskovsoft.mediaserviceinterfaces.data.MediaGroup
 import com.liskovsoft.mediaserviceinterfaces.data.MediaItem
 import com.liskovsoft.mediaserviceinterfaces.data.MediaItemFormatInfo
 import com.liskovsoft.mediaserviceinterfaces.data.SearchOptions
+import com.liskovsoft.sharedutils.okhttp.OkHttpManager
 import com.liskovsoft.sharedutils.prefs.GlobalPreferences
 import com.liskovsoft.youtubeapi.service.YouTubeServiceManager
 import com.liskovsoft.youtubeapi.service.data.YouTubeMediaItemFormatInfo
 import com.liskovsoft.youtubeapi.service.internal.MediaServiceData
 import com.liskovsoft.youtubeapi.videoinfo.V2.VideoInfoService
 import com.liskovsoft.youtubeapi.videoinfo.models.VideoInfo
+import okhttp3.ConnectionSpec
+import okhttp3.Protocol
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -91,6 +94,7 @@ class MoaiTubePlugin : IYouTubePlugin {
         val app = context.applicationContext ?: context
         appContext = app
         PluginAssets.pluginDir = pluginDir
+        useStandardConnection()
         val prefs = GlobalPreferences.instance(app)
         val sysLocale = Locale.getDefault()
         val country = if (sysLocale.language.equals("es", ignoreCase = true) && sysLocale.country.length == 2) {
@@ -105,6 +109,28 @@ class MoaiTubePlugin : IYouTubePlugin {
         data.setFormatEnabled(MediaServiceData.FORMATS_EXTENDED_HLS, true)
         initialized = true
         Log.i(TAG, "MoaiTubePlugin v$PLUGIN_VERSION listo (hl=es gl=$country, pluginDir=${pluginDir.absolutePath})")
+    }
+
+    /**
+     * El motor fuerza HTTP/1.1 y una lista de cifrados propia; YouTube rechaza
+     * esa conexión ("confirma que no eres un bot") aunque la sesión sea buena.
+     * Se vuelve a lo estándar de OkHttp, antes de que el motor arme Retrofit
+     * con este cliente. `mClient` es privado: si cambia al actualizar los
+     * `.aar`, queda avisado en el log y el plugin sigue como antes.
+     */
+    private fun useStandardConnection() {
+        try {
+            val manager = OkHttpManager.instance()
+            val client = manager.client.newBuilder()
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
+                .build()
+            OkHttpManager::class.java.getDeclaredField("mClient")
+                .apply { isAccessible = true }
+                .set(manager, client)
+        } catch (e: ReflectiveOperationException) {
+            Log.e(TAG, "No se pudo usar la conexión estándar", e)
+        }
     }
 
     override fun resolve(videoId: String): String {
@@ -724,7 +750,7 @@ class MoaiTubePlugin : IYouTubePlugin {
         private const val TAG = "MoaiTubePlugin"
 
         /** Mantener sincronizado con `version` en `build.gradle.kts` (raíz). */
-        const val PLUGIN_VERSION = "1.0.15"
+        const val PLUGIN_VERSION = "1.0.16"
 
         // Clientes de MediaServiceCore probados directo contra VideoInfoService
         // (sin pasar por la caché de FormatInfoWrapper) para obtener DASH/HLS HD.
